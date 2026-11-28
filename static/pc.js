@@ -1,13 +1,11 @@
-// pc.js
+console.log("pc.js loaded");
 
-console.log("pc.js loaded"); // Should now appear if the script tag is correct
-
-// Checking if filesData exists to avoid errors if the script runs before the inline script
 if (typeof filesData !== 'undefined') {
     console.log("Files data received:", filesData);
 }
 
-let currentFiles = [...filesData]; // The list that will be manipulated
+let allFiles = [...filesData];     // full list from the server (source of truth)
+let currentFiles = [...allFiles];  // filtered + sorted list being displayed
 let sortBy = 'name'; // Default sort
 let sortOrder = 'asc'; // Default order
 let isSortMenuOpen = false;
@@ -20,6 +18,7 @@ const sortMenu = document.getElementById('sortMenu');
 const loadingOverlay = document.getElementById('loadingOverlay');
 const ptrIndicator = document.getElementById('ptrIndicator');
 const checkCircle = document.getElementById('indicator');
+
 
 // --- Helper Functions ---
 function formatBytes(bytes, decimals = 2) {
@@ -67,32 +66,46 @@ function renderFileList(filesToRender) {
     }
 
     filesToRender.forEach(file => {
-        const fileItem = document.createElement('div');
-        fileItem.className = 'file-item';
-        // Use 'data-' attributes to store info for potential future multi-select
-        fileItem.dataset.filename = file.name;
-        fileItem.dataset.type = file.type;
+        const item = document.createElement('div');
+        item.className = 'file-item';
+        item.dataset.filename = file.name;
+        item.dataset.type = file.type;
 
-        const fileSizeFormatted = formatBytes(file.size_bytes);
-        const fileIconHTML = getFileIcon(file.type, file.extension);
+        const info = document.createElement('div');
+        info.className = 'file-info';
 
+        const icon = document.createElement('span');
+        icon.className = 'file-icon';
+        icon.innerHTML = getFileIcon(file.type, file.extension); // static markup only
 
-        fileItem.innerHTML = `
-            <div class="file-info">
-                <span class="file-icon">${fileIconHTML}</span>
-                <div class="file-details">
-                    <div class="file-name">${file.name}</div>
-                    <div class="file-meta">
-                        <span class="size">${fileSizeFormatted}</span>
-                        <span class="date">${file.modified_date}</span>
-                    </div>
-                </div>
-            </div>
-             <a class="download-btn" href="/api/download/${encodeURIComponent(file.name)}" download>
-                <i class="fa fa-download"></i>
-            </a>
-        `;
-        fileListContainer.appendChild(fileItem);
+        const details = document.createElement('div');
+        details.className = 'file-details';
+
+        const name = document.createElement('div');
+        name.className = 'file-name';
+        name.textContent = file.name;
+
+        const meta = document.createElement('div');
+        meta.className = 'file-meta';
+        const size = document.createElement('span');
+        size.className = 'size';
+        size.textContent = formatBytes(file.size_bytes);
+        const date = document.createElement('span');
+        date.className = 'date';
+        date.textContent = file.modified_date;
+        meta.append(size, date);
+
+        details.append(name, meta);
+        info.append(icon, details);
+
+        const link = document.createElement('a');
+        link.className = 'download-btn';
+        link.href = '/api/download/' + encodeURIComponent(file.name);
+        link.setAttribute('download', file.name);
+        link.innerHTML = '<i class="fa fa-download"></i>';
+
+        item.append(info, link);
+        fileListContainer.appendChild(item);
     });
 }
 
@@ -131,12 +144,9 @@ function filterFiles(files, searchTerm) {
 }
 
 // --- Update Display ---
-function updateDisplay(filesData) {
-    console.log('Setting Filtered');
-    let filtered = filterFiles(filesData, searchInput.value);
-    console.log('Setting Current Files');
+function updateDisplay() {
+    const filtered = filterFiles(allFiles, searchInput.value.trim());
     currentFiles = sortFiles(filtered, sortBy, sortOrder);
-    console.log('Rendering Files list');
     renderFileList(currentFiles);
 }
 console.log("1ST")
@@ -183,7 +193,7 @@ sortMenu.querySelectorAll('a').forEach(link => {
         }
         sortButton.querySelector('i').style.color = '#00bcd4'; // Highlight active sort
 
-        updateDisplay(filesData);
+        updateDisplay();
         isSortMenuOpen = false; // Close menu
         sortButton.querySelector('.fas').style.color = '#fff';
         sortMenu.classList.remove('show');
@@ -192,9 +202,7 @@ sortMenu.querySelectorAll('a').forEach(link => {
 
 // --- Initial Display & Setup ---
 function initialize() {
-    // Initial sort based on default values
-    currentFiles = sortFiles(filesData, sortBy, sortOrder);
-    renderFileList(currentFiles);
+    updateDisplay();
     loadingOverlay.style.opacity = '0';
     setTimeout(() => loadingOverlay.style.display = 'none', 500); // Fade out and hide
 }
@@ -259,12 +267,8 @@ document.addEventListener('touchend', () => {
                 return response.json()
             })
             .then(newFilesData => {
-                const filesData = newFilesData
-                console.log('filesData has been set');
-                // For this example, we just re-sort/filter the existing data to show it works
-                console.log('updating filesData');
-                updateDisplay(filesData); 
-                console.log('Done with UpdateDisplay');
+                allFiles = newFilesData;
+updateDisplay();
     
                 refreshIndicator.classList.remove('refreshing');
                 refreshIndicator.classList.remove('pulling');
@@ -294,45 +298,6 @@ console.log("Hello Kitty")
 // --- Initial Call ---
 window.addEventListener('load', initialize);
 
-// function previewFile(filename) {
-//     const previewModal = document.getElementById('previewModal');
-//     const previewBody = document.getElementById('previewBody');
-
-//     if (!previewModal || !previewBody) {
-//         console.error("Error: previewModal or previewBody element not found in the DOM.");
-//         alert("Error: Preview functionality is not set up correctly.");
-//         return;
-//     }
-
-//     const fileUrl = `/api/download/${filename}`; // Ensure this matches your server's route
-//     const fileExt = filename.split('.').pop().toLowerCase();
-
-//     previewBody.innerHTML = ''; // Clear previous content
-//     previewModal.style.display = 'flex'; // Show modal
-
-//     if (['png','jpg','jpeg','gif','webp'].includes(fileExt)) {
-//         previewBody.innerHTML = `<img src="${fileUrl}" style="max-width:100%; height:auto;" alt="File Preview" />`;
-//         console.log(`Loading image: ${fileUrl}`);
-//     } else if (fileExt === 'txt') {
-//         console.log(`Fetching text file: ${fileUrl}`);
-//         fetch(fileUrl)
-//             .then(res => {
-//                 if (!res.ok) throw new Error(`HTTP error! status: ${res.status}`);
-//                 return res.text();
-//             })
-//             .then(text => {
-//                 const escaped = text.replace(/</g, "&lt;").replace(/>/g, "&gt;");
-//                 previewBody.innerHTML = `<pre style="white-space:pre-wrap; font-family: monospace; margin: 0;">${escaped}</pre>`;
-//             })
-//             .catch(err => {
-//                 console.error("Error previewing text file:", err);
-//                 previewBody.innerHTML = `<p style="color:red;">Error: Could not preview file. ${err.message}</p>`;
-//             });
-//     } else {
-//         previewBody.innerHTML = `<p>File type (${fileExt}) not supported for preview.</p>`;
-//     }
-// }
-
 // Function to show the preview modal and render content
 function previewFile(event, fileInfo) {
     // Prevent default button action if it's a link or something that navigates
@@ -354,22 +319,18 @@ function previewFile(event, fileInfo) {
     let previewContent = '';
     const fileName = fileInfo.name;
     const fileType = fileInfo.type; // Assuming you have a 'type' field like 'image', 'pdf', 'document', etc.
-    const fileUrl = `/api/files/${fileName}`; // Construct the URL to fetch the file content/path
+    const fileUrl = `/api/files/${escapeHtml(fileName)}`; // Construct the URL to fetch the file content/path
 
     // --- Logic to determine preview content based on file type ---
     if (fileType.startsWith('image')) {
         // For images, use an img tag
-        previewContent = `<img src="${fileUrl}" alt="${fileName}" style="max-width: 100%; max-height: 80vh; display: block; margin: auto;">`;
+        previewContent = `<img src="${fileUrl}" alt="${escapeHtml(fileName)}" style="max-width: 100%; max-height: 80vh; display: block; margin: auto;">`;
     } else if (fileType === 'pdf') {
         // For PDFs, embed using an iframe or object tag
         previewContent = `<iframe src="${fileUrl}" style="width:100%; height:80vh; border:none;"></iframe>`;
         // Or using an object tag:
         // previewContent = `<object data="${fileUrl}" type="application/pdf" width="100%" height="80vh">This browser does not support PDFs. Please download the file.</object>`;
     } else if (fileType.startsWith('text') || fileType === 'document' || fileType === 'plain') {
-        // For text files or documents, you might fetch content and display it
-        // NOTE: Fetching large text files directly might be slow.
-        // A better approach for very large files might be to link to them for download.
-        // For simplicity here, we'll assume a simple text fetch.
         fetch(fileUrl)
             .then(response => {
                 if (!response.ok) {
@@ -384,7 +345,7 @@ function previewFile(event, fileInfo) {
             })
             .catch(error => {
                 console.error('Error fetching text file:', error);
-                previewBody.innerHTML = `<p>Error loading preview for ${fileName}. <a href="${fileUrl}" download>Download file</a> instead.</p>`;
+                previewBody.innerHTML = `<p>Error loading preview for ${escapeHtml(fileName)}. <a href="${fileUrl}" download>Download file</a> instead.</p>`;
                 previewModal.style.display = 'flex';
             });
         return; // Exit here as fetch is asynchronous

@@ -1,1 +1,9 @@
 /uploads
+key.pem
+cert.pem
+*.db
+instance/
+static/connect_qr.png
+static/node_modules/
+__pycache__/
+venv/

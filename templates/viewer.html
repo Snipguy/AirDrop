@@ -71,7 +71,7 @@
                                 </div>
                             </div>
                         </div>
-                        <a class="download-btn" href="/api/download/{{ f }}" download="{{ f }}">
+                        <a class="download-btn" href="/api/download/{{ file.name | urlencode }}">
                             <i class="fa fa-download"></i>
                         </a>
                     </div>

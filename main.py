@@ -7,7 +7,7 @@ import os, re, datetime
 import winsound
 import secrets
 import qrcode
-import socket ,time
+import socket , time, threading
 import webbrowser
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -19,9 +19,7 @@ from flask_sqlalchemy import SQLAlchemy
 from werkzeug.utils import secure_filename
 from flask import render_template
 import shutil
-from flask_cors import CORS
-from waitress import serve
-
+import threading, io
 # ---------------- CONFIG ---------------
 
 app = Flask(__name__, static_folder='static')
@@ -31,7 +29,7 @@ UPLOAD_FOLDER = "uploads"
 if not os.path.exists(UPLOAD_FOLDER):
     os.makedirs(UPLOAD_FOLDER)
 
-socketio = SocketIO(app, async_mode="threading", cors_allowed_origins="*")
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
 
 # --------- DataBase ---------
 
@@ -53,9 +51,41 @@ class UploadHistory(db.Model):
 
 
 # --------- STARTUP SETUP ---------
-# APP_PIN = input("🔐 Set access PIN for phone: ").strip()
-APP_PIN = "4444" # for dev branch
+
+APP_PIN = f"{secrets.randbelow(10**6):06d}"   # random 6-digit PIN each start
 SESSION_TOKEN = secrets.token_urlsafe(24)
+
+# APP_PIN = input("🔐 Set access PIN for phone: ").strip()
+# # APP_PIN = "4444" # for dev branch
+# SESSION_TOKEN = secrets.token_urlsafe(24)
+
+FAILED = {}
+FAIL_LOCK = threading.Lock()
+MAX_ATTEMPTS = 5
+LOCKOUT_SECONDS = 300
+
+def lock_remaining(ip):
+    with FAIL_LOCK:
+        rec = FAILED.get(ip)
+        if rec and rec["locked_until"] > time.time():
+            return int(rec["locked_until"] - time.time())
+    return 0
+
+def register_failure(ip):
+    with FAIL_LOCK:
+        rec = FAILED.setdefault(ip, {"count": 0, "locked_until": 0})
+        rec["count"] += 1
+        if rec["count"] >= MAX_ATTEMPTS:
+            rec["locked_until"] = time.time() + LOCKOUT_SECONDS
+            rec["count"] = 0
+
+def reset_failures(ip):
+    with FAIL_LOCK:
+        FAILED.pop(ip, None)
+
+def pin_ok(pin_input):
+    return secrets.compare_digest((pin_input or "").encode(), APP_PIN.encode())
+
 
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -72,6 +102,9 @@ def get_local_ip():
 LOCAL_IP = get_local_ip()
 BASE_URL = f"http://{LOCAL_IP}:5000"
 
+ALLOWED_ORIGINS = [BASE_URL, "http://airdrop.local:5000",
+                   "http://127.0.0.1:5000", "http://localhost:5000"]
+socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=ALLOWED_ORIGINS)
 
 # ---------------- m DNS ----------------
 
@@ -124,62 +157,72 @@ cert_file, key_file = generate_cert()
 
 # ---------------- LOGIN ----------------
 
-def generate_qr():
-    url = f"{BASE_URL}/connect?token={SESSION_TOKEN}"
-    img = qrcode.make(url)
-    img.save("static/connect_qr.png")
-
-    print("\n📱 Scan this QR with your phone:")
-    print(url)
-    print("QR saved as connect_qr.png\n")
-
+PUBLIC_ENDPOINTS = {"login", "login_to_pc", "connect", "logout", "static",
+                    "show_info", "connect_qr"}
 
 @app.before_request
-def capture_user_agent():
-    ua = request.headers.get("User-Agent")
-    # Send UA to JS if you want
-    print("Connected device UA:", ua)
+def require_login():
+    if request.endpoint in PUBLIC_ENDPOINTS or session.get("logged_in"):
+        return
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "Unauthorized"}), 401
+    return redirect(url_for("login"))
 
-    device = session.get("device_name", "Unknown Device")
 
 @app.route("/connect")
 def connect():
     token = request.args.get("token")
 
-    if token != SESSION_TOKEN:
-        abort(403)
+    if not secrets.compare_digest(token or "", SESSION_TOKEN): abort(403)
 
     session["logged_in"] = True
     return redirect(url_for("send_page"))
 
+def check_pin_attempt():
+    ip = request.remote_addr
+    wait = lock_remaining(ip)
+    if wait:
+        return False, (f"<script>alert('Too many attempts. Try again in {wait}s'); window.location=location.pathname;</script>", 429)
+    if pin_ok(request.form.get("password")):
+        reset_failures(ip)
+        session["logged_in"] = True
+        return True, None
+    register_failure(ip)
+    return False, ("<script>alert('Wrong PIN'); window.location=location.pathname;</script>", 401)
+
 @app.route("/", methods=["GET", "POST"])
 def login():
-    db.create_all()
-
     if request.method == "POST":
-        password = request.form.get("password")
-
-        if password == APP_PIN:
-            session["logged_in"] = True
-            return redirect(url_for("send_page"))
-        else:
-            return "<script>alert('Wrong PIN'); window.location='/';</script>"
-
+        ok, err = check_pin_attempt()
+        return redirect(url_for("send_page")) if ok else err
     return render_template("login.html")
+
+
+@app.route("/pc", methods=["GET", "POST"])
+def login_to_pc():
+    if request.method == "POST":
+        ok, err = check_pin_attempt()
+        return redirect(url_for("viewer")) if ok else err
+    return render_template("login2pc.html")
 
 
 # ---------------- SEND PAGE ----------------
 @app.route("/send")
 def send_page():
     if not session.get("logged_in"):
-        return redirect(url_for("login"))
+        return
+
     return render_template("send.html")
 
 
 # ---------------- WEBSOCKET ----------------
 @socketio.on("send_message")
 def handle_message(data):
+    if not session.get("logged_in"):
+        return
+
     text = data.get("text")
+    if not text: return
     pyperclip.copy(text)
 
     sender = session.get("device_name", "Unknown")
@@ -187,7 +230,7 @@ def handle_message(data):
     db.session.commit()
 
     # Auto open URL
-    url_pattern = r"(http?://[^\s]+)"
+    url_pattern = r"(https?://[^\s]+)"
     match = re.search(url_pattern, text)
     if match:
         import webbrowser
@@ -206,15 +249,17 @@ def send_progress(data):
         emit('progress_update', {'progress': percent})
 
 # !!---------------- PC ==> Phone ----------------
-
-SHARED_FOLDER = r"E:\GitHub\AirDrop\uploads"
+SHARED_FOLDER = os.path.abspath(UPLOAD_FOLDER)
 
 
 @app.route('/api/status', methods=['GET'])
 def server_status():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
+    
     return jsonify({
         'status': 'online',
-        'server_time': datetime.now().isoformat(),
+        'server_time': datetime.datetime.now().isoformat(),
         'clients_connected': len(socketio.server.manager.rooms.get('/', {}))
     }), 200
 
@@ -222,6 +267,8 @@ def server_status():
 def network_info():
     hostname = socket.gethostname()
     local_ip = socket.gethostbyname(hostname)
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     
     return jsonify({
         'hostname': hostname,
@@ -232,6 +279,8 @@ def network_info():
 
 @app.route("/api/mobile/recive", methods=["POST"])
 def mobile_recive():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     try:
         data = request.get_json()
 
@@ -247,7 +296,7 @@ def mobile_recive():
         socketio.emit('mobile_data', {
             'device_id': device_id,
             'data': payload,
-            'timestamp': datetime.now().isoformat()
+            'timestamp': datetime.datetime.now().isoformat()
         })
         
         return jsonify({
@@ -272,13 +321,13 @@ def handle_mobile_connect(data):
     session['mobile_devices'].append({
         'id': device_id,
         'type': device_type,
-        'connected_at': datetime.now().isoformat()
+        'connected_at': datetime.datetime.now().isoformat()
     })
 
 
     emit('mobile_connected', {
         'status': 'connected',
-        'server_time': datetime.now().isoformat()
+        'server_time': datetime.datetime.now().isoformat()
     })
 
 @socketio.on('mobile_data_stream')
@@ -286,7 +335,7 @@ def handle_mobile_stream(data):
     socketio.emit('stream_update', {
         'source': 'mobile',
         'data': data,
-        'timestamp': datetime.now().isoformat()
+        'timestamp': datetime.datetime.now().isoformat()
     })
 
 
@@ -336,6 +385,8 @@ def get_file_metadata(folder_path):
 
 @app.route("/api/files")
 def files():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     newFilesData = get_file_metadata(SHARED_FOLDER)
     return newFilesData
 
@@ -346,21 +397,6 @@ def viewer():
 
     all_files_data = get_file_metadata(SHARED_FOLDER)
     return render_template("viewer.html", files_data=all_files_data)
-
-@app.route("/pc", methods=["GET", "POST"])
-def login_to_pc():
-    db.create_all()
-
-    if request.method == "POST":
-        password = request.form.get("password")
-
-        if password == APP_PIN:
-            session["logged_in"] = True
-            return redirect(url_for("viewer"))
-        else:
-            return "<script>alert('Wrong PIN'); window.location='/pc';</script>"
-
-    return render_template("login2pc.html")
 
 #!! PC → Phone endpoint
 @app.route("/api/download/<filename>", methods=["GET"])
@@ -399,10 +435,16 @@ def handle_file_list_request():
 def upload_file():
     if not session.get("logged_in"):
         return jsonify({"message": "Not authorized"})
+
     file = request.files.get("file")
     if not file:
-        return jsonify({"message":"No file selected"})
-    path = os.path.join(UPLOAD_FOLDER, file.filename)
+        return jsonify({"message": "No file selected"})
+
+    filename = secure_filename(file.filename)
+    if not filename:
+        filename = f"{int(time.time())}_upload"
+
+    path = os.path.join(UPLOAD_FOLDER, filename)
     file.save(path)
     print("File saved:", path)
     winsound.MessageBeep(winsound.MB_OK)
@@ -418,10 +460,15 @@ UPLOAD_PROGRESS = {}
 
 @app.route("/api/upload_chunk", methods=["POST"])
 def upload_chunk():
-    file_id = request.form["file_id"]
-    chunk_index = int(request.form["chunk_index"])
-    total_chunks = int(request.form["total_chunks"])
-    chunk = request.files["chunk"]
+    file_id = secure_filename(request.form.get("file_id", ""))
+    try:
+        chunk_index = int(request.form["chunk_index"])
+        total_chunks = int(request.form["total_chunks"])
+    except (KeyError, ValueError):
+        abort(400)
+    chunk = request.files.get("chunk")
+    if not file_id or not chunk or not (0 <= chunk_index < total_chunks <= 10000):
+        abort(400)
 
     file_dir = os.path.join(CHUNKS_FOLDER, file_id)
     os.makedirs(file_dir, exist_ok=True)
@@ -455,12 +502,14 @@ def logout():
 
 @socketio.on("connect")
 def client_connect():
-    print(f"📶 Client connected: {request.remote_addr}")
+    if not session.get("logged_in"):
+        return
     emit("status", {"message": "connected", "ip": request.remote_addr}, broadcast=True)
 
 @socketio.on("disconnect")
 def client_disconnect():
-    print(f"📴 Client disconnected: {request.remote_addr}")
+    if not session.get("logged_in"):
+        return
     emit("status", {"message": "disconnected"}, broadcast=True)
 
 
@@ -468,30 +517,35 @@ def client_disconnect():
 # ---------------- RUN ----------------
 @app.route("/history")
 def show_history():
+    if not session.get("logged_in"):
+        return redirect(url_for("login"))
     messages = Message.query.order_by(Message.timestamp.desc()).all()
     uploads = UploadHistory.query.order_by(UploadHistory.timestamp.desc()).all()
     return render_template("history.html", messages=messages, uploads=uploads)
 
 
-@app.route("/info", methods=["GET", "POST"])
-def show_info():
-    generate_qr()
-    QR_CODE_FILENAME = "connect_qr.png"
+def is_local():
+    return request.remote_addr in ("127.0.0.1", "::1")
 
-    return render_template(
-        "info.html",
-        token = SESSION_TOKEN,
-        BaseUrl = BASE_URL,
-        IP = LOCAL_IP,
-        qr_code_url = QR_CODE_FILENAME,
-        pin = APP_PIN
-    )
+@app.route("/qr")
+def connect_qr():
+    if not is_local():
+        abort(404)
+    img = qrcode.make(f"{BASE_URL}/connect?token={SESSION_TOKEN}")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return send_file(buf, mimetype="image/png")
+
+@app.route("/info")
+def show_info():
+    if not is_local():
+        abort(404)
+    return render_template("info.html", token=SESSION_TOKEN, BaseUrl=BASE_URL,
+                           IP=LOCAL_IP, pin=APP_PIN)
 
 
 def run_server():
-    # webbrowser.open(BASE_URL)
-    # webbrowser.open("http://airdrop.local:5000/info")
-
     print("-" * 60)
     print(f"⚡️ Server starting...")
     print(f"   Local IP Address: {LOCAL_IP}")
@@ -500,21 +554,11 @@ def run_server():
     print(f"   QR Code saved as: connect-qr.png")
     print("-" * 60)
 
-    socketio.run(
-        app,
-        # host="172.20.32.1",
-        # host=f"{LOCAL_IP}",
-        host=f"0.0.0.0",
-        use_reloader=False,
-        # ssl_context=(cert_file, key_file), # needs to be commented if there is no internet
-        debug=True
-    )
+    print(f"   PIN: {APP_PIN}")
+    socketio.run(app, host="0.0.0.0", port=5000,
+                 debug=False, use_reloader=False,
+                 allow_unsafe_werkzeug=True)
 
-
-    CORS(app, resources={
-        r"/api/*": {"origins": "*"},
-        r"/socket.io/*": {"origins": "*"}
-    })
 
 
 if __name__ == "__main__":
