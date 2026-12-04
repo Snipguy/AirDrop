@@ -1,4 +1,3 @@
-import math
 import mimetypes
 from flask import Flask, request, redirect, send_from_directory, url_for, session, jsonify, abort, send_file
 from flask_socketio import SocketIO, emit
@@ -8,7 +7,6 @@ import winsound
 import secrets
 import qrcode
 import socket , time, threading
-import webbrowser
 from cryptography import x509
 from cryptography.x509.oid import NameOID
 from cryptography.hazmat.backends import default_backend
@@ -20,6 +18,7 @@ from werkzeug.utils import secure_filename
 from flask import render_template
 import shutil
 import threading, io
+import atexit
 # ---------------- CONFIG ---------------
 
 app = Flask(__name__, static_folder='static')
@@ -41,13 +40,13 @@ class Message(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     content = db.Column(db.String, nullable=False)
     sender = db.Column(db.String, nullable=False)
-    timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+    timestamp = db.Column(db.DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
 class UploadHistory(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     filename = db.Column(db.String, nullable=False)
     sender = db.Column(db.String, nullable=False)
-    timestamp = db.Column(db.DateTime, default=datetime.datetime.utcnow)
+    timestamp = db.Column(db.DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
 
 
 # --------- STARTUP SETUP ---------
@@ -114,10 +113,15 @@ info = ServiceInfo(
     addresses=[socket.inet_aton(LOCAL_IP)],
     port=5000,
     properties={},
-    server="airdrop.local."
+    server="airdrop.local.",
 )
 zeroconf = Zeroconf()
 zeroconf.register_service(info)
+
+@atexit.register
+def _stop_mdns():
+    zeroconf.unregister_service(info)
+    zeroconf.close()
 
 
 # ---------------- HTTPS CERT ----------------
@@ -133,6 +137,7 @@ def generate_cert():
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, u"MyApp"),
         x509.NameAttribute(NameOID.COMMON_NAME, u"MyApp LAN"),
     ])
+    now = datetime.datetime.now(datetime.timezone.utc)
     cert = x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(
         key.public_key()
     ).serial_number(x509.random_serial_number()).not_valid_before(
@@ -140,6 +145,8 @@ def generate_cert():
     ).not_valid_after(
         datetime.datetime.utcnow() + datetime.timedelta(days=365)
     ).sign(key, hashes.SHA256(), default_backend())
+    .not_valid_before(now)
+    .not_valid_after(now + datetime.timedelta(days=365))
 
     with open("key.pem", "wb") as f:
         f.write(key.private_bytes(
@@ -156,13 +163,15 @@ def generate_cert():
 cert_file, key_file = generate_cert()
 
 # ---------------- LOGIN ----------------
-
 PUBLIC_ENDPOINTS = {"login", "login_to_pc", "connect", "logout", "static",
                     "show_info", "connect_qr"}
+PUBLIC_PATHS = {"/info", "/connect_qr.png"}   # both check localhost themselves
 
 @app.before_request
 def require_login():
-    if request.endpoint in PUBLIC_ENDPOINTS or session.get("logged_in"):
+    print("GATE:", request.path, request.endpoint, request.remote_addr)  # temporary
+    if (request.endpoint in PUBLIC_ENDPOINTS or request.path in PUBLIC_PATHS
+            or session.get("logged_in")):
         return
     if request.path.startswith("/api/"):
         return jsonify({"error": "Unauthorized"}), 401
