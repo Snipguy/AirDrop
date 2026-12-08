@@ -82,21 +82,36 @@ def reset_failures(ip):
     with FAIL_LOCK:
         FAILED.pop(ip, None)
 
-def pin_ok(pin_input):
-    return secrets.compare_digest((pin_input or "").encode(), APP_PIN.encode())
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
+def pin_ok(pin_input):
+    pin = (pin_input or "").strip().translate(DIGITS)   # accepts Persian/Arabic digits
+    return secrets.compare_digest(pin.encode(), APP_PIN.encode())
+
+def check_pin_attempt():
+    ip = request.remote_addr
+    wait = lock_remaining(ip)
+    if wait:
+        return False, f"Too many attempts. Try again in {wait}s.", 429
+    if pin_ok(request.form.get("password")):
+        reset_failures(ip)
+        session["logged_in"] = True
+        return True, None, 200
+    register_failure(ip)
+    return False, "Wrong PIN. Try again.", 401
 
 def get_local_ip():
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        # Does not require internet — just finds LAN IP
-        s.connect(("192.168.0.1", 1))
-        ip = s.getsockname()[0]
+        s.connect(("10.255.255.255", 1))   # no packet is sent
+        return s.getsockname()[0]
     except Exception:
-        ip = "127.0.0.1"
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
     finally:
         s.close()
-    return ip
 
 LOCAL_IP = get_local_ip()
 BASE_URL = f"http://{LOCAL_IP}:5000"
@@ -106,6 +121,7 @@ ALLOWED_ORIGINS = [BASE_URL, "http://airdrop.local:5000",
 socketio = SocketIO(app, async_mode="threading", cors_allowed_origins=ALLOWED_ORIGINS)
 
 # ---------------- m DNS ----------------
+import atexit
 
 info = ServiceInfo(
     "_http._tcp.local.",
@@ -138,15 +154,16 @@ def generate_cert():
         x509.NameAttribute(NameOID.COMMON_NAME, u"MyApp LAN"),
     ])
     now = datetime.datetime.now(datetime.timezone.utc)
-    cert = x509.CertificateBuilder().subject_name(subject).issuer_name(issuer).public_key(
-        key.public_key()
-    ).serial_number(x509.random_serial_number()).not_valid_before(
-        datetime.datetime.utcnow()
-    ).not_valid_after(
-        datetime.datetime.utcnow() + datetime.timedelta(days=365)
-    ).sign(key, hashes.SHA256(), default_backend())
-    .not_valid_before(now)
-    .not_valid_after(now + datetime.timedelta(days=365))
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=365))
+        .sign(key, hashes.SHA256(), default_backend())
+    )
 
     with open("key.pem", "wb") as f:
         f.write(key.private_bytes(
@@ -164,8 +181,8 @@ cert_file, key_file = generate_cert()
 
 # ---------------- LOGIN ----------------
 PUBLIC_ENDPOINTS = {"login", "login_to_pc", "connect", "logout", "static",
-                    "show_info", "connect_qr"}
-PUBLIC_PATHS = {"/info", "/connect_qr.png"}   # both check localhost themselves
+                    "show_info", "connect_qr", "service_worker"}
+PUBLIC_PATHS = {"/info", "/connect_qr.png", "/sw.js"}   # both check localhost themselves
 
 @app.before_request
 def require_login():
@@ -199,21 +216,33 @@ def check_pin_attempt():
     register_failure(ip)
     return False, ("<script>alert('Wrong PIN'); window.location=location.pathname;</script>", 401)
 
+
 @app.route("/", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        ok, err = check_pin_attempt()
-        return redirect(url_for("send_page")) if ok else err
+        ok, error, status = check_pin_attempt()
+        if ok:
+            return redirect(url_for("send_page"))
+        return render_template("login.html", error=error), status
+    if session.get("logged_in"):
+        return redirect(url_for("send_page"))   # installed app opens straight in
     return render_template("login.html")
 
 
 @app.route("/pc", methods=["GET", "POST"])
 def login_to_pc():
     if request.method == "POST":
-        ok, err = check_pin_attempt()
-        return redirect(url_for("viewer")) if ok else err
+        ok, error, status = check_pin_attempt()
+        if ok:
+            return redirect(url_for("viewer"))
+        return render_template("login2pc.html", error=error), status
     return render_template("login2pc.html")
 
+@app.route("/sw.js")
+def service_worker():
+    resp = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "no-cache"   # browser always checks for a new worker
+    return resp
 
 # ---------------- SEND PAGE ----------------
 @app.route("/send")
@@ -228,7 +257,7 @@ def send_page():
 @socketio.on("send_message")
 def handle_message(data):
     if not session.get("logged_in"):
-        return
+        return {"ok": False}
 
     text = data.get("text")
     if not text: return
@@ -247,7 +276,7 @@ def handle_message(data):
 
     winsound.MessageBeep(winsound.MB_OK)
     print("Received:", text)
-    emit("receive_message", {"text": text}, broadcast=True)
+    return {"ok": True}
 
 @socketio.on('start_text_send')
 def send_progress(data):

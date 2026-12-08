@@ -8,40 +8,36 @@ var socket = io();
 // SEND TEXT
 // ==========================
 function sendText() {
-    let textArea = document.getElementById("text");
+    const textArea = document.getElementById("text");
     if (!textArea) return;
+    const text = textArea.value.trim();
+    if (!text) return;
 
-    let text = textArea.value.trim();
-    if (text === "") return;
+    const box = document.getElementById("message");
+    if (box) { box.innerText = "Sending..."; box.style.opacity = "0.6"; }
 
-    let messageBox = document.getElementById("message");
-    if (messageBox) {
-        messageBox.innerText = "Sending...";
-        messageBox.style.opacity = "0.6";
-    }
-
-    socket.emit("send_message", { text: text });
-    textArea.value = "";
+    socket.timeout(5000).emit("send_message", { text: text }, function (err, res) {
+        if (box) box.style.opacity = "1";
+        if (err || !res || !res.ok) {
+            if (box) box.innerText = "❌ Not sent. Check the connection or log in again.";
+            showToast("Message not sent");
+            return; // text stays in the box so nothing is lost
+        }
+        textArea.value = "";
+        if (box) box.innerText = "✔ Sent";
+        showToast("Sent to PC");
+    });
 }
-
-// Receive confirmation
-socket.on("receive_message", function(data) {
-    let messageBox = document.getElementById("message");
-    if (messageBox) {
-        messageBox.innerText = "Sent: " + data.text;
-        messageBox.style.opacity = "1";
-    }
-});
 
 // ==========================
 // STATUS INDICATOR
 // ==========================
-socket.on("status", function(data) {
-    let statusEl = document.getElementById("status");
-    if (statusEl && data.message) {
-        statusEl.innerText = data.message;
-    }
-});
+function setStatus(text) {
+    const el = document.getElementById("status");
+    if (el) el.innerText = text;
+}
+socket.on("connect", () => setStatus("🟢 Connected"));
+socket.on("disconnect", () => setStatus("🔴 Disconnected, reconnecting..."));
 
 // ==========================
 // TOAST FUNCTION
@@ -77,64 +73,140 @@ function showSuccess() {
     }, 2000);
 }
 
-function uploadFile(file) {
+const CHUNK_SIZE = 8 * 1024 * 1024; // 8MB
+const MAX_RETRIES = 3;
+
+const queue = [];
+let uploading = false;
+let batchTotal = 0;
+let batchDone = 0;
+let queueLabel = "";
+
+let uploadStartTime = 0;
+
+
+
+function formatBytes(bytes) {
+    if (!bytes) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+    return (bytes / Math.pow(1024, i)).toFixed(i ? 1 : 0) + " " + units[i];
+}
+
+function setUploadInfo(text) {
+    const el = document.getElementById("uploadInfo");
+    if (el) el.innerText = queueLabel + text;
+}
+
+function updateProgress(uploadedBytes, totalBytes) {
+    const percent = totalBytes ? Math.min(100, Math.floor((uploadedBytes / totalBytes) * 100)) : 100;
+    const bar = document.getElementById("uploadBar");
+    if (bar) bar.style.width = percent + "%";
+
+    const elapsed = (Date.now() - uploadStartTime) / 1000;
+    const speed = elapsed > 0 ? uploadedBytes / elapsed : 0;
+    setUploadInfo(percent + "% • " + formatBytes(speed) + "/s");
+}
+
+function uploadFile(file, onDone) {
     if (!file) return;
 
-    let chunkSize = 8 * 1024 * 1024; // 8MB
-    let totalChunks = Math.ceil(file.size / chunkSize);
-    let fileId = Date.now() + "_" + file.name.replace(/ /g, "_");
-    let currentChunk = 0;
+    uploadStartTime = Date.now();
+    updateProgress(0, file.size);
 
-    let progressBar = document.getElementById("uploadProgress");
-    let progressText = document.getElementById("uploadProgressText");
+    const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
+    const fileId = Date.now() + "_" + file.name.replace(/ /g, "_");
 
-    if (progressBar) progressBar.style.display = "block";
-    startUploadTimer()
+    function fail(message) {
+        queue.length = 0; // stop the remaining files so the error stays visible
+        setUploadInfo("❌ " + file.name + ": " + message);
+        showToast(message);
+        if (onDone) onDone();
+    }
 
-    function sendNextChunk() {
-        let start = currentChunk * chunkSize;
-        let end = Math.min(start + chunkSize, file.size);
-        let blob = file.slice(start, end);
+    function finish() {
+        const bar = document.getElementById("uploadBar");
+        if (bar) bar.style.width = "100%";
+        setUploadInfo("✔ " + file.name + " (" + formatBytes(file.size) + ")");
+        showToast("Uploaded " + file.name);
+        addToHistory(file.name);
+        if (queue.length === 0) { // sound and checkmark once, after the last file
+            showSuccess();
+            playSuccessSound();
+        }
+        if (onDone) onDone();
+    }
 
-        let formData = new FormData();
+    function sendChunk(index, attempt) {
+        const start = index * CHUNK_SIZE;
+        const end = Math.min(start + CHUNK_SIZE, file.size);
+
+        const formData = new FormData();
         formData.append("file_id", fileId);
-        formData.append("chunk_index", currentChunk);
+        formData.append("chunk_index", index);
         formData.append("total_chunks", totalChunks);
-        formData.append("chunk", blob);
+        formData.append("chunk", file.slice(start, end));
 
-        let xhr = new XMLHttpRequest();
+        function retry() {
+            if (attempt < MAX_RETRIES) {
+                setUploadInfo("Connection problem, retrying (" + attempt + "/" + MAX_RETRIES + ")...");
+                setTimeout(() => sendChunk(index, attempt + 1), 1000 * attempt);
+            } else {
+                fail("Upload failed. Check the connection and try again.");
+            }
+        }
+
+        const xhr = new XMLHttpRequest();
         xhr.open("POST", "/api/upload_chunk", true);
 
-        xhr.onload = function() {
-            currentChunk++;
-
-            let percent = Math.floor((currentChunk / totalChunks) * 100);
-            uploadedBytes = currentChunk * 8388608; // need to check if this calculates the speed currectly
-            updateProgress(percent, uploadedBytes);
-
-            if (progressBar) progressBar.value = percent;
-
-            if (progressText)
-                progressText.innerText = "Uploading... " + percent + "%";
-
-            if (currentChunk < totalChunks) {
-                sendNextChunk();
-            } else {
-                if (progressText)
-                    progressText.innerText = "Upload complete!";
-                showToast("Upload finished");
-                addToHistory(file.name);
+        xhr.upload.onprogress = function (e) {
+            if (e.lengthComputable) {
+                updateProgress(Math.min(start + e.loaded, end), file.size);
             }
         };
 
-        xhr.onerror = function() {
-            showToast("Error uploading chunk " + currentChunk);
+        xhr.onload = function () {
+            if (xhr.status === 401) {
+                window.location.href = "/"; // session expired
+                return;
+            }
+            let status = null;
+            if (xhr.status === 200) {
+                try { status = JSON.parse(xhr.responseText).status; } catch (e) {}
+            }
+            const isLast = index === totalChunks - 1;
+            if (status === "complete" && isLast) return finish();
+            if (status === "incomplete" && !isLast) return sendChunk(index + 1, 1);
+            retry(); // bad status, wrong response, or server error
         };
 
+        xhr.onerror = retry;
+        xhr.ontimeout = retry;
         xhr.send(formData);
     }
 
-    sendNextChunk();
+    sendChunk(0, 1);
+}
+
+function enqueueFiles(files) {
+    const list = Array.from(files || []);
+    if (!list.length) return;
+    if (!uploading) { batchTotal = 0; batchDone = 0; }
+    queue.push(...list);
+    batchTotal += list.length;
+    if (!uploading) processQueue();
+}
+
+function processQueue() {
+    if (queue.length === 0) {
+        uploading = false;
+        queueLabel = "";
+        return;
+    }
+    uploading = true;
+    queueLabel = batchTotal > 1 ? "[" + (batchDone + 1) + "/" + batchTotal + "] " : "";
+    const file = queue.shift();
+    uploadFile(file, function () { batchDone++; processQueue(); });
 }
 
 // ==========================
@@ -157,63 +229,26 @@ document.addEventListener("DOMContentLoaded", function() {
         dropZone.addEventListener("drop", function(e) {
             e.preventDefault();
             dropZone.style.background = "";
-
-            let file = e.dataTransfer.files[0];
-            uploadFile(file);
-            showSuccess();
-            playSuccessSound();
-        });
+            enqueueFiles(e.dataTransfer.files);
+            uploadFile(e.dataTransfer.files[0]);
+        }); 
     }
 
     if (fileInput) {
         fileInput.addEventListener("change", function() {
-            let file = this.files[0];
-            uploadFile(file);
-            showSuccess();
-            playSuccessSound();
+            uploadFile(this.files[0]);
+            this.value = "";
+            enqueueFiles(this.files);
+            this.value = "";
         });
     }
 });
 
 
-function toggleTheme() {
-    document.body.classList.toggle("light");
-    localStorage.setItem("theme",
-        document.body.classList.contains("light") ? "light" : "dark"
-    );
-}
-
-window.onload = function() {
-    if (localStorage.getItem("theme") === "light") {
-        document.body.classList.add("light");
-    }
-};
-
-function updateProgress(percent) {
-    document.getElementById("uploadBar").style.width = percent + "%";
-}
-
 function addToHistory(filename) {
     const li = document.createElement("li");
     li.textContent = "📄 " + filename;
     document.getElementById("fileHistory").prepend(li);
-}
-
-
-let uploadStartTime = 0;
-
-function startUploadTimer() {
-    uploadStartTime = Date.now();
-}
-
-function updateProgress(percent, uploadedBytes) {
-    document.getElementById("uploadBar").style.width = percent + "%";
-
-    const elapsed = (Date.now() - uploadStartTime) / 1000;
-    const speed = (uploadedBytes / 1024 / elapsed).toFixed(1);
-
-    document.getElementById("uploadInfo").innerText =
-        percent + "% • " + speed + " KB/s";
 }
 
 
@@ -243,61 +278,5 @@ function showInstallButton() {
 function playSuccessSound() {
     const audio = new Audio("https://actions.google.com/sounds/v1/cartoon/clang_and_wobble.ogg");
     audio.volume = 0.4;
-    audio.play();
+    audio.play().catch(() => {});
 }
-
-// ==========================
-// PHONE SIDE APP
-// ==========================
-
-let receivedFileChunks = [];
-let currentFileMetadata = null;
-
-socket.on('file_metadata', (metadata) => {
-    currentFileMetadata = metadata;
-    receivedFileChunks = [];
-    showToast(`Receiving file: ${metadata.name} (${formatBytes(metadata.size)})`);
-});
-
-socket.on('file_chunk', (data) => {
-    if (!currentFileMetadata) return;
-    
-    // Convert hex back to binary
-    const chunk = new Uint8Array(data.chunk.match(/.{1,2}/g).map(byte => parseInt(byte, 16)));
-    receivedFileChunks[data.index] = chunk;
-    
-    // Update progress
-    const progress = ((data.index + 1) / data.total) * 100;
-    updateDownloadProgress(progress);
-    
-    // When all chunks received
-    if (receivedFileChunks.filter(c => c).length === data.total) {
-        assembleAndSaveFile();
-    }
-});
-
-function assembleAndSaveFile() {
-    const blob = new Blob(receivedFileChunks, { type: currentFileMetadata.type });
-    const url = URL.createObjectURL(blob);
-    
-    // Create download link
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = currentFileMetadata.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    
-    showToast(`File saved: ${currentFileMetadata.name}`);
-    currentFileMetadata = null;
-    receivedFileChunks = [];
-}
-
-
-// Register service worker for offline capability
-if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').then(() => {
-        console.log('Service Worker registered');
-    });
-}
-

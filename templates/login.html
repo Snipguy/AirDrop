@@ -1,13 +1,15 @@
 {% extends "base.html" %} {% block content %}
 
-<script src="{{ url_for('static', filename='app.js') }}"></script>
 <div class="center">
     <div class="card">
         <h1>🔐 Unlock PC</h1>
         <form method="POST">
-            <input type="password" name="password" placeholder="Enter PIN" autofocus style="margin-bottom: 15px;">
+            <input type="password" name="password" placeholder="Enter PIN" autofocus
+            inputmode="numeric" pattern="[0-9]*" autocomplete="off" enterkeyhint="go"
+            style="margin-bottom: 15px;">
             <button type="submit">Unlock</button>
         </form>
+        {% if error %}<div class="error" role="alert">{{ error }}</div>{% endif %}
         <div class="hint">Scan QR from PC screen for instant login</div>
     </div>
 

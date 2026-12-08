@@ -27,9 +27,9 @@
     </div>
 
     <div class="section">
-        <div id="dropZone">📂 Drag & Drop File</div>
-        <input type="file" id="fileInput" hidden>
-        <button onclick="document.getElementById('fileInput').click()">📁 Choose File</button>
+        <div id="dropZone">📂 Drag & Drop Files</div>
+        <input type="file" id="fileInput" hidden multiple>
+        <button onclick="document.getElementById('fileInput').click()">📁 Choose Files</button>
 
         <div class="progress-container">
             <div id="uploadBar"></div>
@@ -42,7 +42,10 @@
         <h3>📜 Recent Files</h3>
         <ul id="fileHistory"></ul>
     </div>
-
+    
+    <div id="status" class="hint">Connecting...</div>
+    <div id="message" class="hint"></div>
+    <div id="toast" class="toast"></div>
 </div>
 
 {% endblock %}
